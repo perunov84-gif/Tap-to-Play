@@ -54,3 +54,14 @@ assets/*.mp3
 *.apk
 *.log
 /android/.kotlin/
+
+assets/**/*.wav
+assets/**/*.mp3
+
+# Personal lesson files
+/lib/score.dart
+*.gp5
+*.gp4
+*.gp
+*.webm
+*.m4a

@@ -25,7 +25,11 @@ Future<void> main() async {
           onPrimary: Colors.black,
         ),
       ),
-      home: Lesson(prefs, assets.listAssets().contains('assets/intro.wav')),
+      home: Lesson(
+        prefs,
+        assets.listAssets().contains('assets/lesson/intro.wav'),
+        hasGuitar: assets.listAssets().contains('assets/lesson/track.wav'),
+      ),
     ),
   );
 }
@@ -33,18 +37,51 @@ Future<void> main() async {
 class Lesson extends StatefulWidget {
   final SharedPreferences prefs;
   final bool recording;
-  const Lesson(this.prefs, this.recording, {super.key});
+  final bool hasGuitar;
+  const Lesson(this.prefs, this.recording, {this.hasGuitar = false, super.key});
   @override
   State<Lesson> createState() => _LessonState();
 }
 
-class _LessonState extends State<Lesson> with WidgetsBindingObserver {
+class _LessonState extends State<Lesson>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  late final progress = AnimationController(vsync: this);
+  late bool automatic = p.getBool('autoTempo') ?? false;
+  int get speed => bpm <= 39
+      ? 1
+      : bpm < 78
+      ? 2
+      : 3;
+  bool reference = false, waiting = false;
+  void changeSpeed(int value) {
+    stop();
+    setState(() {
+      automatic = value == 0;
+      bpm = [78, 39, 59, 78][value];
+    });
+    p.setInt('tempo', bpm);
+    p.setBool('autoTempo', automatic);
+  }
+
   AudioPlayer? audio;
   AudioRecorder? recorder;
   AudioRecorder get rec => recorder ??= AudioRecorder();
   late final p = widget.prefs;
-  late int bar = (p.getInt('bar') ?? 0).clamp(0, bars.length - 1),
-      bpm = p.getInt('tempo') ?? 78;
+  int restoreBar() {
+    final b = p.getInt('bar') ?? 0;
+    if (p.getInt('scoreVersion') == 2) return b.clamp(0, bars.length - 1);
+    final migrated = b + (b >= 6 ? 1 : 0) + (b >= 17 ? 1 : 0);
+    p.setInt('bar', migrated);
+    p.setInt('scoreVersion', 2);
+    return migrated.clamp(0, bars.length - 1);
+  }
+
+  ByteData? track;
+  bool synth = false;
+  bool preview = false;
+  int soundTempo = 78;
+  int playbackFirst = 0, playbackLast = 0;
+  late int bar = restoreBar(), bpm = p.getInt('tempo') ?? 78;
   late bool hint = p.getBool('hint') ?? true;
   bool splash = true,
       playing = false,
@@ -59,6 +96,7 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    lessonFills = false;
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -66,13 +104,43 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
     final player = AudioPlayer();
     player.onPositionChanged.listen((t) {
       if (!mounted || !playing || original) return;
-      final i = (t.inMilliseconds * bpm ~/ 30000).clamp(0, 7);
-      if (step != i) setState(() => step = i);
+      final position =
+          phrases[playbackFirst].offset +
+          t.inMicroseconds / 1000 * (reference ? 1 : soundTempo / 78);
+      var b = bar;
+      while (b < playbackLast && position >= stopMs(b)) {
+        b++;
+      }
+      final fraction = ((position - phrases[b].offset) / span(b)).clamp(
+        0.0,
+        1.0,
+      );
+      progress.value = fraction;
+      final i = currentNote(b, fraction);
+      if (step != i || b != bar) {
+        setState(() {
+          if (bar != b) {
+            bar = b;
+            save();
+          }
+          step = i;
+        });
+      }
     });
     player.onPlayerComplete.listen((_) {
       if (!mounted || !playing) return;
-      final advance = auto && !original && !loop && bar < bars.length - 1;
-      final repeat = loop && !original;
+      if (reference && bar != playbackLast) {
+        bar = playbackLast;
+        save();
+      }
+      progress.reset();
+      final advance =
+          !preview &&
+          (auto || automatic) &&
+          !original &&
+          !loop &&
+          bar < bars.length - 1;
+      final repeat = loop && !original && !preview;
       setState(() {
         playing = false;
         step = -1;
@@ -87,24 +155,35 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
     return player;
   }
 
-  bool prepared = false;
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (prepared) return;
-    prepared = true;
-    precacheImage(const AssetImage('assets/ap.webp'), context).then((_) {
+  bool splashStarted = false;
+  Timer? splashTimer;
+  void startSplash() {
+    if (splashStarted) return;
+    splashStarted = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      setState(() => ready = true);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        Future.delayed(const Duration(seconds: 1), () {
-          if (mounted) setState(() => splash = false);
+      splashTimer = Timer(const Duration(seconds: 1), () {
+        if (!mounted) return;
+        setState(() => splash = false);
+        // Clear the portrait artwork before asking Android to rotate the activity.
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          if (!mounted) return;
+          await SystemChrome.setPreferredOrientations(const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]);
+          if (!mounted) return;
+          {
+            splashTimer = Timer(const Duration(milliseconds: 1200), () {
+              if (mounted) setState(() => allowLetterbox = true);
+            });
+          }
         });
       });
     });
   }
 
-  bool ready = false;
+  bool allowLetterbox = false;
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
@@ -114,7 +193,9 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    splashTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
+    progress.dispose();
     sub?.cancel();
     recorder?.dispose();
     audio?.dispose();
@@ -126,6 +207,9 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
   }
 
   Future<void> stop() async {
+    progress.stop();
+    progress.reset();
+    waiting = false;
     token++;
     final hadMic = mic != 0;
     setState(() {
@@ -148,20 +232,49 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> listen([bool source = false]) async {
+  Future<void> listen([
+    bool source = false,
+    bool guitar = false,
+    bool demo = false,
+  ]) async {
     await stop();
     if (!mounted) return;
+    final id = token;
     setState(() {
       playing = true;
-      original = source;
-      step = source ? -1 : 0;
+      preview = demo;
+      soundTempo = demo ? 39 : bpm;
+      original = source && !guitar;
+      reference = !demo && !original && widget.hasGuitar && (guitar || !synth);
+      step = -1;
+      playbackFirst = bar;
+      playbackLast = reference && (auto || automatic) && !loop
+          ? bars.length - 1
+          : bar;
     });
     try {
-      await (audio ??= initAudio()).play(
-        source
-            ? AssetSource('intro.wav')
-            : BytesSource(renderBar(bar, bpm, click), mimeType: 'audio/wav'),
-      );
+      final player = audio ??= initAudio();
+      Source data;
+      if (original) {
+        data = AssetSource('lesson/intro.wav');
+      } else if (reference) {
+        track ??= await rootBundle.load('assets/lesson/track.wav');
+        if (!mounted || id != token) return;
+        data = BytesSource(
+          trackSlice(track!, bar, playbackLast, click),
+          mimeType: 'audio/wav',
+        );
+      } else {
+        data = BytesSource(
+          renderBar(bar, soundTempo, click && !demo),
+          mimeType: 'audio/wav',
+        );
+      }
+      await player.setSource(data);
+      if (!mounted || id != token) return;
+      await player.setPlaybackRate(reference ? bpm / 78 : 1);
+      if (!mounted || id != token) return;
+      await player.resume();
     } catch (_) {
       await stop();
       message('Не удалось запустить звук');
@@ -204,7 +317,7 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
       final buffer = <int>[];
       sub = stream.listen(
         (bytes) {
-          if (mic == 0 || !mounted) return;
+          if (mic == 0 || !mounted || waiting) return;
           final data = ByteData.sublistView(bytes);
           for (int i = 0; i + 1 < bytes.length; i += 2) {
             buffer.add(data.getInt16(i, Endian.little));
@@ -232,18 +345,45 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
             hits = cents.abs() < 40 ? hits + 1 : 0;
             if (mic == 2 && hits >= 2) {
               hits = 0;
-              step++;
-              if (step == 8) {
-                step = 0;
-                if (!loop) {
-                  if (bar == 17) {
-                    go(18);
-                  } else {
-                    bar++;
-                    save();
-                  }
-                }
-              }
+              waiting = true;
+              final current = step;
+              final last = groupEnd(bar, current);
+              progress.value = startOf(bar, current);
+              progress
+                  .animateTo(
+                    startOf(bar, last + 1),
+                    duration: Duration(
+                      microseconds:
+                          (span(bar) *
+                                  78000 *
+                                  (startOf(bar, last + 1) -
+                                      startOf(bar, current)) /
+                                  bpm)
+                              .round(),
+                    ),
+                    curve: Curves.linear,
+                  )
+                  .then((_) {
+                    if (!mounted || token != id || mic != 2) return;
+                    if (last == attacks(bar) - 1 &&
+                        !loop &&
+                        (bar + 1 >= bars.length || strum(bar + 1))) {
+                      go(bar + 1);
+                      return;
+                    }
+                    setState(() {
+                      waiting = false;
+                      step = (last + 1) % attacks(bar);
+                      if (step == 0) {
+                        progress.reset();
+                        if (!loop) {
+                          bar++;
+                          save();
+                        }
+                      }
+                      reading = 'Струна ${6 - stringAt(bar, step)}';
+                    });
+                  });
             }
           });
         },
@@ -268,6 +408,70 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
     onPressed: action,
     icon: Icon(i, color: active ? Colors.white : Colors.grey.shade500),
   );
+  Future<void> explain(int index) async {
+    final b = bar;
+    final pull = technique(b, index) == Technique.pull;
+    final n = patterns[b][index];
+    final low = int.parse(patterns[b][3][1]),
+        high = int.parse(patterns[b][4][1]);
+    final finger = high == 3 ? 'мизинцем' : 'указательным пальцем';
+    final target = low == 0 ? 'открытая струна' : 'лад $low';
+    final hold = low == 0 ? '' : 'Удерживай первый лад указательным пальцем. ';
+    final pause = phrases[b].onsets[6] - phrases[b].onsets[5];
+    await stop();
+    if (!mounted) return;
+    final demo = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      pull ? 'P  ·  Срыв' : 'H  ·  Hammer-on',
+                      style: const TextStyle(
+                        color: Color(0xffca9bff),
+                        fontSize: 21,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Закрыть',
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+              Text('${bars[b]}   ·   Струна ${n[0]}   ·   ${low}h${high}p$low'),
+              const SizedBox(height: 10),
+              Text(
+                pull
+                    ? '$hold Слегка подцепи струну $finger на $high-м ладу и сними палец. Должна зазвучать $target. Следующий щипок через $pause мс при обычной скорости.'
+                    : '$hold Щипни струну один раз ($target). Сразу ударь $finger по $high-му ладу рядом с порожком. Затем сделай срыв. Правой рукой повторно не щипай.',
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(ctx, true),
+                icon: const Icon(Icons.slow_motion_video),
+                label: const Text('Фрагмент вдвое медленнее'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (demo == true && mounted) {
+      await listen(false, false, true);
+    }
+  }
+
   void menu() {
     stop();
     showModalBottomSheet<void>(
@@ -279,25 +483,52 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
             mainAxisSize: MainAxisSize.min,
             children: [
               const ListTile(
-                title: Text('Синий дым  ·  Многоточие'),
-                subtitle: Text('Учебная аранжировка   /   Tap to Play 1.0.0'),
+                title: Text('Упражнения для гитары'),
+                subtitle: Text('Учебная аранжировка   /   Tap to Play 1.3.1'),
               ),
-              for (int i = 0; i < 3; i++)
+              for (int i = 0; i < parts.length; i++)
                 ListTile(
                   leading: Icon(
                     i == part ? Icons.play_arrow : Icons.music_note,
                   ),
                   title: Text(parts[i]),
-                  trailing: Text(i == 2 ? 'Бой' : 'Перебор'),
+                  trailing: Text(strum(partStarts[i]) ? 'Бой' : 'Перебор'),
                   onTap: () {
                     Navigator.pop(ctx);
-                    go([0, 7, 18][i]);
+                    go(partStarts[i]);
+                  },
+                ),
+              SwitchListTile(
+                title: const Text('Дополнительные ноты'),
+                subtitle: const Text('Усложнить первые два фрагмента'),
+                value: lessonFills,
+                onChanged: (v) {
+                  Navigator.pop(ctx);
+                  setState(() {
+                    lessonFills = v;
+                    synth = v;
+
+                    save();
+                  });
+                },
+              ),
+              if (widget.hasGuitar)
+                SwitchListTile(
+                  title: const Text('Учебный синтез вместо записи'),
+                  subtitle: const Text('По умолчанию звучит гитара из записи'),
+                  value: synth,
+                  onChanged: (v) {
+                    Navigator.pop(ctx);
+                    setState(() {
+                      synth = v;
+                      if (!v) lessonFills = false;
+                    });
                   },
                 ),
               if (widget.recording)
                 ListTile(
                   leading: const Icon(Icons.headphones),
-                  title: const Text('Вступление из MP3  ·  0:21'),
+                  title: const Text('Вступление'),
                   onTap: () {
                     Navigator.pop(ctx);
                     listen(true);
@@ -311,7 +542,7 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
                   microphone(1);
                 },
               ),
-              if (part < 2)
+              if (!strum(bar))
                 ListTile(
                   leading: const Icon(Icons.mic),
                   title: const Text('Переход по сыгранным нотам'),
@@ -329,11 +560,17 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
                 },
               ),
               SwitchListTile(
-                title: const Text('Играть такты подряд'),
-                value: auto,
+                title: const Text('Играть фрагменты подряд'),
+                value: auto || automatic,
                 onChanged: (v) {
                   Navigator.pop(ctx);
-                  setState(() => auto = v);
+                  setState(() {
+                    auto = v;
+                    if (!v) {
+                      automatic = false;
+                      p.setBool('autoTempo', false);
+                    }
+                  });
                 },
               ),
             ],
@@ -345,20 +582,36 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
     if (splash) {
-      return Scaffold(
-        body: Center(
-          child: ready
-              ? Image.asset(
-                  'assets/ap.webp',
-                  width: min(MediaQuery.sizeOf(context).width * .62, 340),
-                )
-              : null,
+      final side = min(size.width * .62, 340.0);
+      return ColoredBox(
+        color: Colors.black,
+        child: Center(
+          child: Image.asset(
+            'assets/ap.webp',
+            width: side,
+            height: side,
+            fit: BoxFit.contain,
+            excludeFromSemantics: true,
+            frameBuilder: (context, child, frame, synchronous) {
+              if (frame != null) startSplash();
+              return child;
+            },
+          ),
         ),
       );
     }
+    if (size.width < size.height) {
+      if (!allowLetterbox) return const ColoredBox(color: Colors.black);
+      return RotatedBox(quarterTurns: 1, child: lessonView());
+    }
+    return lessonView();
+  }
+
+  Widget lessonView() {
     final name = chord(bar, max(0, step));
-    final next = bars[bar].contains(' ') && step < 4
+    final next = bars[bar].contains(' ') && step < 3
         ? chord(bar, 4)
         : bar + 1 < bars.length
         ? chord(bar + 1, 0)
@@ -374,7 +627,7 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
                   icon(Icons.menu, 'Урок и настройки', menu, true),
                   const Expanded(
                     child: Text(
-                      'Синий дым',
+                      'Упражнения',
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontWeight: FontWeight.w600,
@@ -385,7 +638,7 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
                   TextButton(
                     onPressed: menu,
                     child: Text(
-                      '${parts[part]}  ·  ${part == 2 ? 'Бой' : 'Перебор'}  ⌄',
+                      '${parts[part]}  ·  ${strum(bar) ? 'Бой' : 'Перебор'}  ⌄',
                     ),
                   ),
                   Expanded(
@@ -394,6 +647,16 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
                       textAlign: TextAlign.end,
                     ),
                   ),
+                  if (widget.hasGuitar)
+                    icon(Icons.headphones, 'Гитара из записи', () {
+                      if (lessonFills) {
+                        setState(() {
+                          lessonFills = false;
+                          synth = false;
+                        });
+                      }
+                      listen(true, true);
+                    }, reference && playing),
                   icon(Icons.grid_on, 'Подсказка аккорда', () {
                     setState(() => hint = !hint);
                     p.setBool('hint', hint);
@@ -447,9 +710,55 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
                               ),
                             ),
                           Expanded(
-                            child: CustomPaint(
-                              size: Size.infinite,
-                              painter: Score(bar, step, hint),
+                            child: LayoutBuilder(
+                              builder: (context, box) {
+                                final cell =
+                                    box.maxWidth * .89 / max(8, attacks(bar));
+                                final u = box.maxHeight / 8.8;
+                                return Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    CustomPaint(
+                                      painter: Score(
+                                        bar,
+                                        step,
+                                        hint,
+                                        progress,
+                                        (playing && !original) || waiting,
+                                      ),
+                                    ),
+                                    for (int i = 4; i <= 5; i++)
+                                      if (technique(bar, i) != null)
+                                        Positioned(
+                                          left:
+                                              box.maxWidth * .085 +
+                                              cell * i -
+                                              min(22.0, cell / 2),
+                                          top: max(
+                                            0.0,
+                                            (int.parse(patterns[bar][i][0]) -
+                                                        .38) *
+                                                    u -
+                                                22,
+                                          ),
+                                          width: min(44.0, cell),
+                                          height: 44,
+                                          child: Semantics(
+                                            button: true,
+                                            label: i == 4
+                                                ? 'Hammer-on'
+                                                : 'Срыв',
+                                            child: GestureDetector(
+                                              key: ValueKey('tech$i'),
+                                              behavior: HitTestBehavior.opaque,
+                                              onTap: () => explain(i),
+                                              child: const SizedBox.expand(),
+                                            ),
+                                          ),
+                                        ),
+                                  ],
+                                );
+                              },
                             ),
                           ),
                         ],
@@ -462,52 +771,81 @@ class _LessonState extends State<Lesson> with WidgetsBindingObserver {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Text(original ? 'Вступление из MP3' : reading),
+                    Text(
+                      original
+                          ? (reference
+                                ? 'Гитара · такт ${bar + 1}'
+                                : 'Вступление из MP3')
+                          : reading,
+                    ),
                     icon(Icons.close, 'Остановить', stop, true),
                   ],
                 )
               else
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    TextButton(
-                      onPressed: () {
-                        stop();
-                        setState(
-                          () => bpm = switch (bpm) {
-                            78 => 39,
-                            39 => 59,
-                            59 => 20,
-                            _ => 78,
-                          },
-                        );
-                        p.setInt('tempo', bpm);
-                      },
-                      child: Text('$bpm BPM'),
-                    ),
-                    icon(
-                      Icons.repeat_one,
-                      'Повтор такта',
-                      () => setState(() => loop = !loop),
-                      loop,
-                    ),
-                    FilledButton.icon(
-                      onPressed: playing ? stop : listen,
-                      icon: Icon(playing ? Icons.stop : Icons.play_arrow),
-                      label: Text(playing ? 'Стоп' : 'Слушать'),
-                    ),
-                    icon(
-                      Icons.mic,
-                      part == 2 ? 'Тюнер' : 'Проверять ноты',
-                      () => microphone(part == 2 ? 1 : 2),
-                    ),
-                    TextButton(
-                      onPressed: () => go(bar == bars.length - 1 ? 0 : bar + 1),
-                      child: Text(
-                        bar == bars.length - 1 ? 'Сначала' : 'Дальше  ›',
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      TextButton(
+                        onPressed: bar == 0 ? null : () => go(bar - 1),
+                        child: const Text('‹  Назад'),
                       ),
-                    ),
-                  ],
+                      PopupMenuButton<int>(
+                        tooltip: 'Скорость',
+                        onSelected: changeSpeed,
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(value: 1, child: Text('1 · Медленно')),
+                          PopupMenuItem(value: 2, child: Text('2 · Умеренно')),
+                          PopupMenuItem(
+                            value: 3,
+                            child: Text('3 · Обычный темп'),
+                          ),
+                          PopupMenuItem(
+                            value: 0,
+                            child: Text('Авто · подряд в обычном темпе'),
+                          ),
+                        ],
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            vertical: 12,
+                            horizontal: 4,
+                          ),
+                          child: Text(
+                            automatic ? 'Авто ▾' : 'Скорость $speed ▾',
+                          ),
+                        ),
+                      ),
+                      icon(Icons.repeat_one, 'Повтор фрагмента', () {
+                        final restart = playing;
+                        setState(() => loop = !loop);
+                        if (restart) listen();
+                      }, loop),
+                      FilledButton.icon(
+                        onPressed: playing ? stop : listen,
+                        icon: Icon(playing ? Icons.stop : Icons.play_arrow),
+                        label: Text(
+                          playing
+                              ? 'Стоп'
+                              : synth
+                              ? 'Синтез'
+                              : 'Слушать',
+                        ),
+                      ),
+                      icon(
+                        Icons.mic,
+                        strum(bar) ? 'Тюнер' : 'Проверять ноты',
+                        () => microphone(strum(bar) ? 1 : 2),
+                      ),
+                      TextButton(
+                        onPressed: () =>
+                            go(bar == bars.length - 1 ? 0 : bar + 1),
+                        child: Text(
+                          bar == bars.length - 1 ? 'Сначала' : 'Далее  ›',
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               LinearProgressIndicator(
                 value: (bar + 1) / bars.length,
@@ -577,22 +915,30 @@ class Diagram extends CustomPainter {
 }
 
 class Score extends CustomPainter {
+  final bool teaching = lessonFills;
   final int bar, step;
   final bool hint;
-  Score(this.bar, this.step, this.hint);
+  final Animation<double> progress;
+  final bool running;
+  Score(this.bar, this.step, this.hint, this.progress, this.running)
+    : super(repaint: progress);
   @override
   bool shouldRepaint(Score old) =>
-      old.bar != bar || old.step != step || old.hint != hint;
+      old.teaching != teaching ||
+      old.bar != bar ||
+      old.step != step ||
+      old.hint != hint ||
+      old.running != running;
   @override
   void paint(Canvas c, Size size) {
     final w = size.width,
         h = size.height,
         u = h / 8.8,
-        fs = min(w / 18, u * .94);
-    if (section(bar) < 2) {
+        fs = min(w / max(18, attacks(bar) * 2.1), u * .94);
+    if (!strum(bar)) {
       for (int j = 0; j < 6; j++) {
         final y = u * (j + 1.6);
-        label(c, 'eBGDAE'[j], w * .045, y, fs * .69, Colors.white60);
+        label(c, '123456'[j], w * .045, y, fs * .69, Colors.white60);
         c.drawLine(
           Offset(w * .08, y),
           Offset(w * .98, y),
@@ -602,49 +948,115 @@ class Score extends CustomPainter {
         );
       }
     }
-    for (int i = 0; i < 8; i++) {
-      final x = w * (.14 + i * .112);
-      if (i == 0 || i == 4 && bars[bar].contains(' ')) {
+    for (int i = 0; i < attacks(bar); i++) {
+      final cell = .89 / max(8, attacks(bar));
+      final x = w * (.085 + (i + .5) * cell);
+      if (i == 0 || i == 3 && bars[bar].contains(' ')) {
         label(c, chord(bar, i), x, u * .48, fs * .92);
       }
-      final active = i == step;
+      if (i == attacks(bar) - 1 && startOf(bar, i) < .68 && i <= 7) {
+        label(c, 'Держи', w * .87, u * .5, fs * .68, const Color(0xffc79aff));
+      }
+      final active = running
+          ? currentNote(bar, progress.value) == i
+          : i == step;
+      if (running || step >= 0) {
+        final v = running
+            ? ((progress.value - startOf(bar, i)) /
+                      (startOf(bar, i + 1) - startOf(bar, i)))
+                  .clamp(0.0, 1.0)
+            : (i < step ? 1.0 : 0.0);
+        final rect = Rect.fromLTWH(
+          x - w * cell * .47,
+          u * 7.49,
+          w * (i == attacks(bar) - 1 ? .975 - x / w + cell * .47 : cell * .94),
+          4,
+        );
+        c.drawRRect(
+          RRect.fromRectAndRadius(rect, const Radius.circular(2)),
+          Paint()..color = Colors.white24,
+        );
+        if (v > 0) {
+          c.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromLTWH(rect.left, rect.top, rect.width * v, 4),
+              const Radius.circular(2),
+            ),
+            Paint()..color = const Color(0xffb87aff),
+          );
+        }
+      }
       if (active) {
         c.drawRRect(
           RRect.fromRectAndRadius(
             Rect.fromLTWH(x - w * .043, u, w * .086, u * 6.2),
             const Radius.circular(12),
           ),
-          Paint()..color = Colors.white12,
+          Paint()..color = const Color(0x554c219d),
         );
       }
-      if (section(bar) == 2) {
+      final tech = technique(bar, i);
+      if (tech != null) {
+        final y = (int.parse(patterns[bar][i][0]) + .6) * u;
+        final dx = w * cell;
+        final mid = x - dx / 2;
+        final violet = active
+            ? const Color(0xffe7caff)
+            : const Color(0xffbc83ff);
+        final path = Path()
+          ..moveTo(x - dx + fs * .39, y - fs * .45)
+          ..quadraticBezierTo(mid, y - u * 1.03, x - fs * .39, y - fs * .45);
+        c.drawPath(
+          path,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..color = violet
+            ..strokeWidth = active ? 2.8 : 1.7,
+        );
+        c.drawCircle(
+          Offset(mid, y - 1.14 * u),
+          fs * .40,
+          Paint()..color = Colors.black,
+        );
         label(
           c,
-          strokes[i].isEmpty ? '·' : strokes[i],
+          tech == Technique.hammer ? 'H' : 'P',
+          mid,
+          y - 1.14 * u,
+          fs * .71,
+          violet,
+        );
+      }
+      if (strum(bar)) {
+        label(
+          c,
+          patterns[bar][i],
           x,
           h * .47,
           fs * 1.85,
           active ? Colors.white : Colors.white70,
         );
       } else {
-        final s = stringAt(bar, i), y = (6.6 - s) * u;
-        c.drawCircle(
-          Offset(x, y),
-          fs * .63,
-          Paint()..color = active ? Colors.white : Colors.black,
-        );
-        label(
-          c,
-          '${fret(bar, i, s)}',
-          x,
-          y,
-          fs,
-          active ? Colors.black : Colors.white,
-        );
+        for (final tone in notes(bar, i)) {
+          final s = 6 - int.parse(tone[0]), y = (6.6 - s) * u;
+          c.drawCircle(
+            Offset(x, y),
+            fs * .63,
+            Paint()..color = active ? Colors.white : Colors.black,
+          );
+          label(
+            c,
+            '${fret(bar, i, s)}',
+            x,
+            y,
+            fs,
+            active ? Colors.black : Colors.white,
+          );
+        }
       }
       label(
         c,
-        section(bar) == 2 || !hint ? '1и2и3и4и'[i] : 'pimiaimi'[i],
+        fingerHint(bar, i, hint),
         x,
         h * .91,
         fs * .76,
