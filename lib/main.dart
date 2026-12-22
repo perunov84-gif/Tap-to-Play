@@ -484,7 +484,7 @@ class _LessonState extends State<Lesson>
             children: [
               const ListTile(
                 title: Text('Упражнения для гитары'),
-                subtitle: Text('Учебная аранжировка   /   Tap to Play 1.3.1'),
+                subtitle: Text('Учебная аранжировка   /   Tap to Play 1.3.2'),
               ),
               for (int i = 0; i < parts.length; i++)
                 ListTile(
